@@ -501,7 +501,27 @@ fn is_group_identity_rejection(error: &crate::prekeys::AdvBootstrapError) -> boo
     error.sources().any(|cause| {
         cause.is::<DeviceListIdentityConflict>()
             || cause.is::<crate::prekeys::AdvPrimaryBundleError>()
+            || is_per_contact_server_refusal(cause)
     })
+}
+
+/// Since 2026-12-07 the server answers some single-primary bootstrap fetches
+/// with 400; one refused member must not abort the whole group fanout.
+/// Throttling (429) and server faults (5xx) still fail the send.
+fn is_per_contact_server_refusal(cause: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        cause.downcast_ref::<IqError>(),
+        Some(IqError::ServerError {
+            code: 400 | 404 | 406,
+            ..
+        })
+    ) || matches!(
+        cause.downcast_ref::<wacore::request::IqError>(),
+        Some(wacore::request::IqError::ServerError {
+            code: 400 | 404 | 406,
+            ..
+        })
+    )
 }
 
 #[derive(Clone, Copy, Default)]
@@ -3512,6 +3532,29 @@ mod tests {
                 .sources()
                 .any(|cause| cause.is::<CachedAdvIdentityError>())
         );
+    }
+
+    #[test]
+    fn group_identity_rejection_skips_member_refused_by_server_but_not_throttling() {
+        use crate::prekeys::{AdvBootstrapError, AdvIdentityQueryError};
+        use std::sync::Arc;
+
+        let refused = |code| {
+            AdvBootstrapError::Shared(Arc::new(AdvBootstrapError::Query(
+                AdvIdentityQueryError::Iq(Box::new(crate::test_utils::server_error_iq(
+                    code,
+                    "bad-request",
+                    None,
+                    None,
+                ))),
+            )))
+        };
+        for code in [400, 404, 406] {
+            assert!(is_group_identity_rejection(&refused(code)), "code {code}");
+        }
+        for code in [429, 500, 503] {
+            assert!(!is_group_identity_rejection(&refused(code)), "code {code}");
+        }
     }
 
     /// Sign fictitious key-index details with the shared test account.
